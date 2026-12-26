@@ -7,6 +7,9 @@
 | `media_service.py` | весь код: модели, определение типа, конвертация, API, веб-маршрут, самопроверка |
 | `media_config.py` | конфиг: порт, лимиты, качество WebP/WebM по умолчанию, число потоков |
 | `web/index.html` | веб-интерфейс: выбрать или перетащить файл, скачать результат |
+| `requirements.txt` / `requirements-dev.txt` | зависимости для запуска / для `--selftest` (добавляет `httpx`) |
+| `Dockerfile`, `docker-compose.yml` | сборка образа для хостинга или запуска на сервере |
+| `Procfile`, `render.yaml` | готовые конфиги для Railway/Heroku-подобных хостингов и Render |
 
 Фото конвертируются в **WebP** (Pillow), видео — в **WebM** (ffmpeg). Заявленному MIME никто не верит:
 тип проверяется по фактическому содержимому. Если файл — не фото и не видео, API отвечает `415` и говорит об этом.
@@ -20,7 +23,8 @@
 Нужен **Python 3.10 или новее** (код совместим с 3.10: без `enum.StrEnum` и прочих новинок 3.11).
 
 ```powershell
-pip install fastapi "uvicorn[standard]" python-multipart pydantic pillow imageio-ffmpeg httpx
+pip install -r requirements.txt          # для запуска сервиса
+pip install -r requirements-dev.txt      # + httpx для --selftest
 ```
 
 `httpx` нужен только для `--selftest`, `imageio-ffmpeg` — чтобы не ставить ffmpeg руками.
@@ -383,3 +387,54 @@ python media_service.py --selftest
 | «Не удалось прочитать изображение» | битый файл или HEIC без `pillow-heif` |
 | `413 Request Entity Too Large` | поднять `MEDIA_MAX_BYTES` и лимит на прокси/nginx |
 | Видео конвертируется долго | поднять `crf` (быстрее, хуже) или `cpu_used` |
+
+---
+
+## 11. Хостинг
+
+### Docker (локально или на своём сервере)
+
+```bash
+docker build -t media-converter .
+docker run --rm -p 8000:8000 media-converter
+# или с сохранением результатов на диске:
+docker compose up --build
+```
+
+В образе уже всё нужное: Python 3.10, зависимости, ffmpeg из `imageio-ffmpeg`, веб-интерфейс.
+`MEDIA_HOST=0.0.0.0` и `MEDIA_OUTPUT_DIR=/data/converted` заданы в `Dockerfile`, данные
+вынесены в том `/data`.
+
+### Render / Railway / похожие PaaS
+
+1. Залейте репозиторий на GitHub (ветка `converter-2.0` или `main`).
+2. **Render:** New → Web Service → подключить репозиторий → Runtime: Docker →
+   Health Check Path: `/api/health`. Или New → Blueprint — он подхватит `render.yaml`.
+3. **Railway:** New Project → Deploy from GitHub repo — Dockerfile определится сам;
+   если деплоить как Python-сервис, используется `Procfile`.
+4. Готово: сервис слушает порт из переменной `PORT`, которую выдаёт хостинг
+   (`media_config.py` понимает и `PORT`, и `MEDIA_PORT`), веб-интерфейс — на `/`.
+
+Переменные окружения, полезные на хостинге:
+
+| Переменная | Зачем |
+|---|---|
+| `PORT` | порт, который выдаёт хостинг (поддерживается автоматически) |
+| `MEDIA_HOST` | `0.0.0.0`, если платформа не задаёт его сама |
+| `MEDIA_MAX_BYTES` | ограничить размер файла под лимиты бесплатного тарифа (например, `52428800` = 50 МБ) |
+| `MEDIA_MAX_WORKERS` | число одновременных конвертаций (на слабом тарифе — `1`–`2`) |
+| `MEDIA_OUTPUT_DIR` | папка для результатов (на PaaS диск эфемерный — файлы живут до перезапуска) |
+| `MEDIA_DEBUG` | `1` — подробный лог в stdout |
+
+Особенности бесплатных тарифов: контейнер может «засыпать» без запросов (первый запрос после
+сна дольше), а диск эфемерный — скачивайте результат сразу после конвертации. Для долгого
+хранения подключите постоянный том к `/data` и задайте `MEDIA_OUTPUT_DIR=/data/converted`.
+
+### Свой VPS без Docker
+
+```bash
+pip install -r requirements.txt
+uvicorn media_service:app --host 0.0.0.0 --port 8000
+```
+
+Спереди обычно ставят nginx с `client_max_body_size`, равным `MEDIA_MAX_BYTES`.

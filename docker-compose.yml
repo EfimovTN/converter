@@ -1,0 +1,13 @@
+services:
+  media:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      MEDIA_MAX_BYTES: "209715200"
+      MEDIA_MAX_WORKERS: "2"
+    volumes:
+      - converted:/data
+
+volumes:
+  converted:
