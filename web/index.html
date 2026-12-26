@@ -115,6 +115,20 @@
   .field input::placeholder { color: rgba(148, 163, 184, 0.55); }
   .field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.2); }
   .settings-note { margin: 12px 0 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .settings-actions { margin-top: 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .reset-btn {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 8px 14px; border-radius: 10px;
+    font-family: inherit; font-size: 13px; font-weight: 600;
+    color: var(--text); background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border); cursor: pointer;
+    transition: border-color .15s, background .15s, color .15s, transform .1s;
+  }
+  .reset-btn:hover { border-color: var(--accent2); background: rgba(34, 211, 238, 0.1); color: #fff; }
+  .reset-btn:active { transform: translateY(1px); }
+  .reset-btn.flash { border-color: var(--ok); color: var(--ok); background: rgba(52, 211, 153, 0.1); }
+  .reset-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .reset-hint { font-size: 12px; color: var(--muted); }
 
   .results { margin-top: 22px; display: none; }
   .results.show { display: block; }
@@ -223,6 +237,13 @@
           <input id="optCrf" type="number" min="0" max="63" step="1" placeholder="32" inputmode="numeric">
         </div>
       </div>
+      <div class="settings-actions">
+        <button class="reset-btn" id="resetOpts" type="button" title="Очистить ширину, высоту, качество и CRF — размеры останутся как в исходнике">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+          Вернуть как в исходнике
+        </button>
+        <span class="reset-hint" id="resetHint">сбросить ширину, высоту, качество и CRF</span>
+      </div>
       <p class="settings-note">Ширина и высота — рамка, в которую вписывается кадр с сохранением пропорций. Для видео стороны выравниваются до чётных. Пустые поля — значения по умолчанию.</p>
     </details>
 
@@ -259,6 +280,8 @@
   var optHeight = document.getElementById("optHeight");
   var optQuality = document.getElementById("optQuality");
   var optCrf = document.getElementById("optCrf");
+  var resetOpts = document.getElementById("resetOpts");
+  var resetHint = document.getElementById("resetHint");
 
   var queue = [];
   var active = 0;
@@ -523,6 +546,17 @@
   // если файл уронили мимо зоны — не даём браузеру открыть его вместо страницы
   window.addEventListener("dragover", function (e) { e.preventDefault(); });
   window.addEventListener("drop", function (e) { e.preventDefault(); });
+
+  // --- вернуть настройки как в исходнике ---
+  resetOpts.addEventListener("click", function () {
+    [optWidth, optHeight, optQuality, optCrf].forEach(function (inp) { inp.value = ""; });
+    resetOpts.classList.add("flash");
+    resetHint.textContent = "готово: размеры и качество — по умолчанию";
+    setTimeout(function () {
+      resetOpts.classList.remove("flash");
+      resetHint.textContent = "сбросить ширину, высоту, качество и CRF";
+    }, 1800);
+  });
 
   // --- очистить ---
   clearBtn.addEventListener("click", function () {

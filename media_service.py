@@ -1132,6 +1132,7 @@ def _selftest() -> int:
     check("GET / -> 200", res.status_code == 200, str(res.status_code))
     check("страница: WebP и WebM", "WebP" in page and "WebM" in page, "")
     check("страница: выбор и перетаскивание", 'id="dropzone"' in page and 'id="fileInput"' in page, "")
+    check("страница: кнопка сброса настроек", 'id="resetOpts"' in page and "Вернуть как в исходнике" in page, "")
     check("GET /docs -> 200", client.get("/docs").status_code == 200)
 
     # --- фото ---------------------------------------------------------------
