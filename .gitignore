@@ -1,0 +1,22 @@
+# Виртуальные окружения и кэш Python
+.venv/
+__pycache__/
+*.pyc
+
+# Результаты конвертации
+converted/
+
+# Записи экрана из record_screen.py
+screen_*.mp4
+
+# Посторонние файлы, лежащие в этой же папке (не относятся к конвертеру)
+assets/
+crosshair_overlay/
+js/
+python_app/
+qwen-free/
+tools/
+index.html
+proxy.py
+README.md
+worker.js

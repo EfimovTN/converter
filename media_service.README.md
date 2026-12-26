@@ -1,0 +1,343 @@
+# media_service.py — FastAPI: приём файлов, определение типа, WebP / WebM
+
+Сервис из двух Python-файлов:
+
+| Файл | Что это |
+|---|---|
+| `media_service.py` | весь код: модели, определение типа, конвертация, API, самопроверка |
+| `media_config.py` | конфиг: порт, лимиты, качество WebP/WebM по умолчанию |
+
+Фото конвертируются в **WebP** (Pillow), видео — в **WebM** (ffmpeg). Заявленному MIME никто не верит:
+тип проверяется по фактическому содержимому. Если файл — не фото и не видео, API отвечает `415` и говорит об этом.
+
+---
+
+## 1. Установка
+
+Нужен **Python 3.10 или новее** (код совместим с 3.10: без `enum.StrEnum` и прочих новинок 3.11).
+
+```powershell
+pip install fastapi "uvicorn[standard]" python-multipart pydantic pillow imageio-ffmpeg httpx
+```
+
+`httpx` нужен только для `--selftest`, `imageio-ffmpeg` — чтобы не ставить ffmpeg руками.
+
+### Про ffmpeg
+
+**Pillow не умеет видео** — это библиотека только для растровых картинок. Видео конвертирует внешний `ffmpeg`:
+
+* либо системный ffmpeg в `PATH` (Windows: `winget install Gyan.FFmpeg`);
+* либо бинарник из пакета `imageio-ffmpeg` — он уже в команде установки выше.
+
+Проверка: `GET /api/health` → `"video_supported": true`.
+
+---
+
+## 2. Запуск
+
+```powershell
+python media_service.py                    # http://127.0.0.1:8000
+python media_service.py --selftest         # проверка без запуска сервера
+uvicorn media_service:app --reload         # альтернатива
+```
+
+| Адрес | Что там |
+|---|---|
+| `POST /api/photo` | фото → WebP |
+| `POST /api/video` | видео → WebM |
+| `GET /api/health` | проверка, что сервер жив |
+| `GET /` | `404` — на корне ничего нет |
+| `GET /openapi.json` | машинночитаемая схема API |
+| `GET /docs` | интерактивная документация Swagger UI |
+
+Своего веб-интерфейса нет: на `/` пусто (`404`), HTML-страниц и форм нет — всё передаётся запросами
+к API (`curl`, `requests`, свой клиент). Открывается только `/docs` — штатная страница FastAPI, чтобы
+посмотреть и потрогать эндпоинты. Если она не нужна, в `media_service.py` замените `docs_url="/docs"`
+на `docs_url=None` (схема `/openapi.json` при этом останется, чтобы убрать и её — задайте
+`openapi_url=None`).
+
+---
+
+## 3. API
+
+| Метод | Путь | Описание |
+|---|---|---|
+| `POST` | `/api/photo` | **только фото** → WebP; качество и размер в форме |
+| `POST` | `/api/video` | **только видео** → WebM; качество, размер и звук в форме |
+| `POST` | `/api/media` | один файл, тип определяется сам (фото → WebP, видео → WebM) |
+| `POST` | `/api/media/batch` | несколько файлов, параметры по умолчанию |
+| `GET` | `/api/files/{name}` | скачать результат (`.webp` / `.webm`) |
+| `GET` | `/api/health` | состояние, наличие ffmpeg, текущие настройки по умолчанию |
+
+Файл передаётся в поле `file` (в batch — `files`, можно повторять).
+
+### Параметры качества `POST /api/photo`
+
+Передаются как обычные поля multipart-формы (не query-строка):
+
+| Поле | Тип | По умолчанию | Смысл |
+|---|---|---|---|
+| `quality` | 1..100 | 82 | качество WebP; меньше — меньше файл |
+| `lossless` | true/false | false | сжатие без потерь (`quality` не действует) |
+| `method` | 0..6 | 6 | усилие сжатия Pillow: больше — меньше размер, медленнее |
+| `width` | 16..16384 | нет | ширина результата, px |
+| `height` | 16..16384 | нет | высота результата, px |
+
+`width` / `height` — рамка, в которую вписывается картинка с сохранением пропорций: если задано только одно
+значение, второе считается автоматически; если оба — результат вписывается в рамку (одна сторона может быть
+меньше). Маленький исходник увеличивается до заданного размера.
+
+### Параметры кодирования `POST /api/video`
+
+| Поле | Тип | По умолчанию | Смысл |
+|---|---|---|---|
+| `crf` | 0..63 | 32 | качество VP9/VP8: меньше — лучше картинка и больше файл |
+| `cpu_used` | 0..8 | 2 | скорость кодирования: больше — быстрее и хуже |
+| `audio_bitrate` | `\d{2,4}k` | 96k | битрейт Opus, например `128k` |
+| `width` | 16..16384 | нет | ширина кадра результата, px |
+| `height` | 16..16384 | нет | высота кадра результата, px |
+
+`width` / `height` работают так же: рамка с сохранением пропорций; стороны всегда приводятся к чётным
+(требование VP8/VP9), поэтому для «неудобных» пропорций результат может отличаться на 1–2 пикселя.
+
+Неверные значения дают `422` от FastAPI/Pydantic, применённые значения возвращаются в поле `options`.
+
+### Примеры
+
+```powershell
+# фото: качество 90, результат 1280x720
+curl.exe -X POST http://127.0.0.1:8000/api/photo `
+  -F "file=@C:\pics\photo.jpg" -F "quality=90" -F "width=1280" -F "height=720"
+
+# видео: crf 28, кадр 1280x720, звук 128k
+curl.exe -X POST http://127.0.0.1:8000/api/video `
+  -F "file=@C:\video\clip.mp4" -F "crf=28" -F "width=1280" -F "height=720" -F "audio_bitrate=128k"
+
+# автоопределение типа
+curl.exe -X POST http://127.0.0.1:8000/api/media -F "file=@photo.jpg"
+
+# пакетно
+curl.exe -X POST http://127.0.0.1:8000/api/media/batch -F "files=@a.png" -F "files=@notes.txt"
+```
+
+```python
+import requests
+
+with open("photo.jpg", "rb") as fh:
+    r = requests.post(
+        "http://127.0.0.1:8000/api/photo",
+        files={"file": ("photo.jpg", fh, "image/jpeg")},
+        data={"quality": 90, "width": 1280, "height": 720},
+    )
+print(r.status_code, r.json())
+```
+
+### Успех (фото)
+
+```json
+{
+  "status": "ok",
+  "message": "Изображение JPEG преобразовано в WebP.",
+  "filename": "photo.jpg",
+  "declared_mime": "image/jpeg",
+  "detected_mime": "image/jpeg",
+  "declared_matches": true,
+  "kind": "image",
+  "target_format": "webp",
+  "converted": true,
+  "size_in": 184320,
+  "size_out": 74210,
+  "width": 1280,
+  "height": 720,
+  "frames": 1,
+  "url": "/api/files/6f1c0f0e5a2b4c0f9d0e8b7a6c5d4e3f.webp",
+  "options": {"quality": 90, "lossless": false, "method": 6, "width": 1280, "height": 720},
+  "warnings": []
+}
+```
+
+### Успех (видео)
+
+```json
+{
+  "status": "ok",
+  "message": "Видео преобразовано в WebM (VP9/VP8 + Opus).",
+  "kind": "video",
+  "detected_mime": "video/mp4",
+  "declared_matches": true,
+  "target_format": "webm",
+  "converted": true,
+  "size_in": 5242880,
+  "size_out": 1835008,
+  "width": 1280,
+  "height": 720,
+  "url": "/api/files/1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d.webm",
+  "options": {"crf": 32, "cpu_used": 2, "audio_bitrate": "96k", "width": 1280, "height": 720},
+  "warnings": []
+}
+```
+
+### Не фото и не видео → `415`
+
+```json
+{
+  "status": "rejected",
+  "message": "Файл не является ни изображением, ни видео — конвертировать нечего.",
+  "filename": "notes.txt",
+  "declared_mime": "text/plain",
+  "detected_mime": null,
+  "declared_matches": false,
+  "kind": "other",
+  "size_in": 11,
+  "url": null,
+  "warnings": []
+}
+```
+
+Отправка не на тот маршрут тоже `415`, но с подсказкой:
+
+* видео на `/api/photo` → «Это видео, а не изображение. Отправьте файл на POST /api/video.»
+* фото на `/api/video` → «Это изображение, а не видео. Отправьте файл на POST /api/photo.»
+
+---
+
+## 4. Как определяется тип
+
+Заявленному MIME никто не верит — проверка в два уровня.
+
+**1. Заявленный MIME (Pydantic).** `UploadMeta` нормализует тип (`Image/JPEG; charset=x` → `image/jpeg`),
+проверяет формат `type/subtype`, вырезает путь из имени файла, запрещает лишние поля.
+
+**2. Фактическое содержимое:**
+
+* сигнатуры: JPEG, PNG, GIF, BMP, TIFF, ICO, JPEG2000, WEBP, AVI, ISO BMFF (`ftyp`: mp4, mov, m4v, 3gp,
+  avif, heic), старый QuickTime без `ftyp` (`moov`/`mdat`/`wide`), **MPEG-TS и M2TS** (пакеты 188/192 байта
+  с `0x47`), Matroska/WebM, Ogg/Theora, FLV, MPEG-PS/ES, ASF/WMV;
+* для картинок — `PIL.Image.open()` + `verify()`;
+* если сигнатур не хватило — **вопрос ffmpeg**: `ffmpeg -i файл` показывает контейнер и наличие видеопотока.
+  Это и есть ответ на старую проблему «прислал mp4, а сервис говорит, что это не видео»: контейнер вроде
+  `.ts`, `.mts`, старый `.mov` или MP4 с нестандартным брендом раньше не распознавался, теперь распознаётся.
+
+Проверка ffmpeg запускается только для неопознанных файлов (не для каждого) и не считает видео картинки:
+кодеки `mjpeg`, `png`, `webp`, `gif` и т. п. отбрасываются.
+
+**`declared_matches`** показывает, совпал ли заявленный класс с фактическим:
+
+* `true` — совпал (в т. ч. `video/mp4` против фактического `video/mp2t`: оба видео, предупреждений нет);
+* `false` — не совпал, в `warnings` будет пояснение;
+* `null` — клиент прислал `application/octet-stream` или вообще без типа; это не «несовпадение»,
+  а «тип определён по содержимому».
+
+---
+
+## 5. Что происходит при конвертации
+
+**Фото → WebP (Pillow):**
+
+* EXIF-поворот применяется (`ImageOps.exif_transpose`);
+* палитра, прозрачность, CMYK, 16 бит приводятся к `RGB` / `RGBA`;
+* анимированный GIF остаётся анимированным WebP с теми же задержками и циклом;
+* `width` / `height` масштабируют пропорционально (`LANCZOS`), в т. ч. каждый кадр анимации;
+* `quality`, `lossless`, `method` передаются прямо в Pillow.
+
+**Видео → WebM (ffmpeg):**
+
+* VP9 (`libvpx-vp9`), при отсутствии кодека — автоматический откат на VP8;
+* `width` / `height` — фильтр `scale` с сохранением пропорций; стороны приводятся к чётным;
+* аудио — Opus, битрейт из `audio_bitrate`;
+* чётные стороны кадра и `yuv420p` — требование VP8/VP9;
+* если файл уже WebM — перекодирования нет (`converted: false`), об этом будет warning.
+
+---
+
+## 6. Конфиг `media_config.py`
+
+Все значения лежат в одном файле, каждое можно переопределить переменной окружения (она важнее файла):
+
+| Константа | Переменная | По умолчанию |
+|---|---|---|
+| `HOST` / `PORT` | `MEDIA_HOST` / `MEDIA_PORT` | `127.0.0.1` / `8000` |
+| `MAX_UPLOAD_BYTES` | `MEDIA_MAX_BYTES` | 200 МБ |
+| `OUTPUT_DIR` | `MEDIA_OUTPUT_DIR` | `./converted` рядом со скриптом |
+| `WEBP_QUALITY` | `MEDIA_WEBP_QUALITY` | 82 |
+| `WEBP_METHOD` | `MEDIA_WEBP_METHOD` | 6 |
+| `WEBP_LOSSLESS` | `MEDIA_WEBP_LOSSLESS` | false |
+| `WEBP_WIDTH` / `WEBP_HEIGHT` | `MEDIA_WEBP_WIDTH` / `MEDIA_WEBP_HEIGHT` | нет |
+| `WEBM_CRF` | `MEDIA_WEBM_CRF` | 32 |
+| `WEBM_CPU_USED` | `MEDIA_WEBM_CPU_USED` | 2 |
+| `WEBM_AUDIO_BITRATE` | `MEDIA_WEBM_AUDIO` | `96k` |
+| `WEBM_WIDTH` / `WEBM_HEIGHT` | `MEDIA_WEBM_WIDTH` / `MEDIA_WEBM_HEIGHT` | нет |
+| `WEBM_TIMEOUT` | `MEDIA_WEBM_TIMEOUT` | 600 с |
+| `FFMPEG_PROBE_TIMEOUT` | `MEDIA_PROBE_TIMEOUT` | 20 с |
+| `MAX_ANIM_FRAMES` | `MEDIA_MAX_ANIM_FRAMES` | 300 кадров |
+| `DEBUG` | `MEDIA_DEBUG` | false |
+
+`DEBUG=1` печатает в stdout этапы обработки (чтение, определение типа, шаги конвертации) — для отладки,
+в обычной работе вывод остаётся чистым.
+
+```powershell
+$env:MEDIA_PORT="9000"; $env:MEDIA_WEBP_QUALITY="90"; python media_service.py
+```
+
+Значения из конфига — это **значения по умолчанию** для `/api/photo` и `/api/video`; конкретный запрос
+может передать свои параметры формы.
+
+---
+
+## 7. Самопроверка
+
+```powershell
+python media_service.py --selftest
+```
+
+Проверяется в памяти (33 проверки):
+
+* `/api/photo`: PNG → WebP, размеры, сигнатура, `quality` по умолчанию;
+* `quality=30` против `quality=95` — файл действительно меньше;
+* `width=100` и `height=50` — результат 50x50 (вписан в рамку), `width=100` — 100x100, `height=64` — 64x64;
+* анимированный GIF → несколько кадров;
+* `text/plain` и подмена MIME → `415`;
+* `/api/video`: mp4 → WebM, `warnings` пустые, `declared_matches: true`, `crf` в ответе;
+* MP4 с испорченным брендом → ffmpeg всё равно находит видео;
+* видео на `/api/photo` и фото на `/api/video` → `415` с правильной подсказкой;
+* batch → корректные счётчики.
+
+```
+       ffmpeg: ...\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v9.0.2.exe
+[ok]   /api/photo PNG -> 200
+...
+Все проверки пройдены.
+```
+
+---
+
+## 8. Ограничения
+
+* Файл читается в память целиком с лимитом `MEDIA_MAX_BYTES`.
+* Одно изображение — не больше 50 Мпикс (защита от «бомб» декомпрессии); больше — `400`.
+* Анимация конвертируется не больше `MAX_ANIM_FRAMES` кадров (по умолчанию 300), остальные отбрасываются
+  с предупреждением в `warnings`.
+* Pillow и ffmpeg синхронные и грузят CPU, поэтому вызовы уходят в `run_in_threadpool`; при большой
+  нагрузке дополнительно ограничивайте число одновременных запросов.
+* HEIC/AVIF определяются, но открываются только с `pillow-heif`, иначе `400` «Не удалось прочитать изображение».
+* Аудио, PDF, архивы, документы → `415`.
+* Результаты лежат в `converted/` и сами не удаляются; отдаются только имена `^[0-9a-f]{32}\.(webp|webm)$`.
+* Если ffmpeg нет и контейнер не в таблице сигнатур, видео определится как «не медиа» — поставьте ffmpeg.
+* `/api/media/batch` не принимает параметры качества и размера: только значения из конфига.
+* `width`/`height` увеличивают маленький исходник до заданной рамки; для видео стороны всегда чётные,
+  поэтому результат может отличаться от запрошенного на 1–2 px.
+
+---
+
+## 9. Частые проблемы
+
+| Симптом | Решение |
+|---|---|
+| `Form data requires "python-multipart"` | `pip install python-multipart` |
+| `ffmpeg не найден: Pillow не умеет конвертировать видео` | поставить ffmpeg в `PATH` или `pip install imageio-ffmpeg` |
+| `422` на `/api/photo` | `quality` 1..100, `method` 0..6, `width`/`height` 16..16384 |
+| `422` на `/api/video` | `crf` 0..63, `cpu_used` 0..8, `width`/`height` 16..16384, `audio_bitrate` вида `96k` |
+| `StarletteDeprecationWarning` про `httpx` при `--selftest` | безобидное предупреждение новой версии Starlette, на работу не влияет |
+| «Не удалось прочитать изображение» | битый файл или HEIC без `pillow-heif` |
+| `413 Request Entity Too Large` | поднять `MEDIA_MAX_BYTES` и лимит на прокси/nginx |
+| Видео конвертируется долго | поднять `crf` (быстрее, хуже) или `cpu_used` |
