@@ -10,13 +10,13 @@ converted/
 screen_*.mp4
 
 # Посторонние файлы, лежащие в этой же папке (не относятся к конвертеру)
-assets/
-crosshair_overlay/
-js/
-python_app/
-qwen-free/
-tools/
-index.html
-proxy.py
-README.md
-worker.js
+/assets/
+/crosshair_overlay/
+/js/
+/python_app/
+/qwen-free/
+/tools/
+/index.html
+/proxy.py
+/README.md
+/worker.js

@@ -3,10 +3,11 @@
 Настройки — в media_config.py (можно переопределять переменными окружения).
 
 Маршруты:
+  GET  /                 веб-интерфейс: выбрать или перетащить файл
   POST /api/photo        фото -> WebP, параметры качества в форме
   POST /api/video        видео -> WebM, параметры кодирования в форме
   POST /api/media        один файл с автоопределением типа
-  POST /api/media/batch  несколько файлов сразу
+  POST /api/media/batch  несколько файлов сразу (обрабатываются параллельно)
   GET  /api/files/{name} результат
   GET  /api/health       состояние и настройки
 
@@ -18,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import re
@@ -26,17 +28,18 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path, PurePath
-from typing import Annotated
+from typing import Annotated, Any, Callable
 
 import media_config as cfg
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps, ImageSequence, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from starlette.concurrency import run_in_threadpool
 
 # Защита от «бомб» декомпрессии: 50 Мпикс хватает обычным фото
 # (4K ≈ 8 Мпикс, 8K ≈ 33 Мпикс). Всё, что больше, отвергается сразу,
@@ -45,6 +48,16 @@ Image.MAX_IMAGE_PIXELS = 50_000_000
 
 # Предел кадров анимации и отладочный вывод задаются в media_config.py.
 _MAX_ANIM_FRAMES: int = cfg.MAX_ANIM_FRAMES
+
+# Пул потоков для тяжёлых операций (Pillow, ffmpeg, probe). Размер — cfg.MAX_WORKERS.
+_MAX_WORKERS: int = max(1, cfg.MAX_WORKERS)
+_EXECUTOR = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="media-worker")
+
+
+async def _run_heavy(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Выполняет синхронную функцию в пуле потоков, не блокируя event loop."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_EXECUTOR, partial(func, *args, **kwargs))
 
 
 def _debug(*parts: object) -> None:
@@ -592,8 +605,10 @@ def _run_ffmpeg(exe: str, src: Path, dst: Path, options: VideoOptions) -> None:
       - -threads N             — верхний лимит потоков кодировщика
       - -filter_threads N      — масштабирование тоже в несколько потоков
     """
+    # Потоки делим между параллельными задачами (MAX_WORKERS), чтобы несколько
+    # одновременных ffmpeg не боролись за все ядра сразу.
     cpus = os.cpu_count() or 4
-    threads = str(max(2, min(cpus, 8)))
+    threads = str(max(1, min(cpus // _MAX_WORKERS, 8)))
     tile_cols = _tile_columns_for(options.width)
 
     attempts: list[list[str]] = [
@@ -742,7 +757,7 @@ async def process_upload(
         )
 
     _debug("-> detect start")
-    detection = await run_in_threadpool(detect, raw)
+    detection = await _run_heavy(detect, raw)
     _debug(f"detect -> {detection.kind} {detection.mime} src={detection.source}")
 
     matches, note = _declared_note(meta, detection)
@@ -794,7 +809,7 @@ async def process_upload(
     try:
         if detection.kind is MediaKind.IMAGE:
             _debug("-> image_to_webp start")
-            payload, info = await run_in_threadpool(image_to_webp, raw, image_options)
+            payload, info = await _run_heavy(image_to_webp, raw, image_options)
             _debug(f"<- image_to_webp done: {len(payload)} bytes")
             ext, target, converted = ".webp", "webp", True
             message = (
@@ -812,7 +827,7 @@ async def process_upload(
             warnings.append("Файл уже WebM: параметры кодирования не применялись.")
         else:
             _debug("-> video_to_webm start")
-            payload, info = await run_in_threadpool(
+            payload, info = await _run_heavy(
                 video_to_webm, raw, mime=detection.mime, options=video_options
             )
             _debug(f"<- video_to_webm done: {len(payload)} bytes")
@@ -854,18 +869,29 @@ async def process_upload(
 
 app = FastAPI(
     title="Media Service",
-    version="1.2.0",
-    docs_url="/docs",  # при необходимости включите: "/docs"
+    version="2.0.0",
+    docs_url="/docs",
     redoc_url=None,
     openapi_url="/openapi.json",
     description=(
         "Определение типа файла по MIME и по содержимому. "
-        "Фото -> WebP с настройкой качества, видео -> WebM."
+        "Фото -> WebP с настройкой качества, видео -> WebM. "
+        "Веб-интерфейс — на главной странице /."
     ),
 )
 
+WEB_DIR = Path(__file__).parent / "web"
 ALLOWED_OUTPUT = re.compile(r"^[0-9a-f]{32}\.(webp|webm)$")
 MEDIA_TYPES = {".webp": "image/webp", ".webm": "video/webm"}
+
+
+@app.get("/", response_class=FileResponse, include_in_schema=False)
+def index():
+    """Веб-интерфейс: выбрать или перетащить файл и скачать результат."""
+    page = WEB_DIR / "index.html"
+    if not page.is_file():
+        raise HTTPException(status_code=404, detail="Страница не найдена.")
+    return FileResponse(page, media_type="text/html; charset=utf-8")
 
 
 @app.get("/api/health")
@@ -873,10 +899,13 @@ def health() -> dict[str, object]:
     ffmpeg = find_ffmpeg()
     return {
         "status": "ok",
+        "version": app.version,
         "ffmpeg": ffmpeg,
         "video_supported": ffmpeg is not None,
         "max_upload_mb": cfg.MAX_UPLOAD_BYTES // (1024 * 1024),
         "output_dir": str(cfg.OUTPUT_DIR),
+        "max_workers": _MAX_WORKERS,
+        "ui": (WEB_DIR / "index.html").is_file(),
         "defaults": {
             "webp": {
                 "quality": cfg.WEBP_QUALITY,
@@ -960,20 +989,64 @@ async def convert_video(
     responses={415: {"model": MediaResult}, 400: {"model": MediaResult}},
     summary="Один файл с автоопределением: фото -> WebP, видео -> WebM",
 )
-async def convert_one(file: UploadFile = File(..., description="Фото или видео")):
-    return _respond(await process_upload(file))
+async def convert_one(
+    file: UploadFile = File(..., description="Фото или видео"),
+    quality: Annotated[int | None, Form(ge=1, le=100, description="Качество WebP (только для фото), 1..100")] = None,
+    lossless: Annotated[bool | None, Form(description="WebP без потерь (только для фото)")] = None,
+    method: Annotated[int | None, Form(ge=0, le=6, description="Усилие сжатия WebP, 0..6")] = None,
+    crf: Annotated[int | None, Form(ge=0, le=63, description="Качество VP9/VP8 (только для видео), 0..63")] = None,
+    cpu_used: Annotated[int | None, Form(ge=0, le=8, description="Скорость кодирования, 0..8")] = None,
+    audio_bitrate: Annotated[
+        str | None, Form(pattern=r"^\d{2,4}k$", description="Битрейт Opus, например 96k")
+    ] = None,
+    width: Annotated[int | None, Form(ge=16, le=16384, description="Ширина результата, px")] = None,
+    height: Annotated[int | None, Form(ge=16, le=16384, description="Высота результата, px")] = None,
+):
+    """Любые из параметров качества/размера необязательны; неподходящие для типа
+    файла (например, crf для фото) просто игнорируются."""
+    image_overrides = {
+        key: value
+        for key, value in {
+            "quality": quality, "lossless": lossless, "method": method,
+            "width": width, "height": height,
+        }.items()
+        if value is not None
+    }
+    video_overrides = {
+        key: value
+        for key, value in {
+            "crf": crf, "cpu_used": cpu_used, "audio_bitrate": audio_bitrate,
+            "width": width, "height": height,
+        }.items()
+        if value is not None
+    }
+    return _respond(
+        await process_upload(
+            file,
+            image_options=ImageOptions(**image_overrides),
+            video_options=VideoOptions(**video_overrides),
+        )
+    )
 
 
 @app.post(
     "/api/media/batch",
     response_model=BatchResponse,
-    summary="Несколько файлов за один запрос (параметры по умолчанию)",
+    summary="Несколько файлов за один запрос: обрабатываются параллельно",
 )
 async def convert_many(files: list[UploadFile] = File(..., description="Список фото и видео")):
     if not files:
         raise HTTPException(status_code=400, detail="Не передано ни одного файла.")
 
-    items = [await process_upload(item) for item in files]
+    # Параллельная обработка: файлы читаются и конвертируются одновременно,
+    # не больше MAX_WORKERS за раз (чтобы не перегрузить CPU и память).
+    sem = asyncio.Semaphore(_MAX_WORKERS)
+
+    async def run_one(item: UploadFile) -> MediaResult:
+        async with sem:
+            return await process_upload(item)
+
+    items = list(await asyncio.gather(*(run_one(item) for item in files)))
     return BatchResponse(
         total=len(items),
         converted=sum(1 for item in items if item.status is Status.OK),
@@ -1050,6 +1123,17 @@ def _selftest() -> int:
     health = client.get("/api/health").json()
     print(f"       ffmpeg: {health['ffmpeg'] or 'не найден (видео недоступно)'}")
 
+    # --- веб-интерфейс и многопоточность ------------------------------------
+    check("health: версия 2.0.0", health.get("version") == "2.0.0", str(health.get("version")))
+    check("health: max_workers", int(health.get("max_workers") or 0) >= 1, str(health.get("max_workers")))
+
+    res = client.get("/")
+    page = res.text
+    check("GET / -> 200", res.status_code == 200, str(res.status_code))
+    check("страница: WebP и WebM", "WebP" in page and "WebM" in page, "")
+    check("страница: выбор и перетаскивание", 'id="dropzone"' in page and 'id="fileInput"' in page, "")
+    check("GET /docs -> 200", client.get("/docs").status_code == 200)
+
     # --- фото ---------------------------------------------------------------
     res = client.post("/api/photo", files={"file": ("photo.png", make_png(), "image/png")})
     body = res.json()
@@ -1101,6 +1185,20 @@ def _selftest() -> int:
     res = client.post("/api/photo", files={"file": ("anim.gif", make_gif(), "image/gif")})
     check("GIF -> 200", res.status_code == 200, res.text)
     check("GIF -> кадры сохранены", (res.json().get("frames") or 0) > 1, res.text)
+
+    res = client.post(
+        "/api/media",
+        files={"file": ("auto.png", make_png(), "image/png")},
+        data={"width": "32", "quality": "40"},
+    )
+    body = res.json() if res.status_code == 200 else {}
+    check("/api/media: авто + параметры -> 200", res.status_code == 200, res.text)
+    check(
+        "/api/media: ширина и качество применены",
+        (body.get("width"), body.get("height")) == (32, 24)
+        and body.get("options", {}).get("quality") == 40,
+        res.text,
+    )
 
     # --- отказы -------------------------------------------------------------
     res = client.post("/api/photo", files={"file": ("notes.txt", b"hello", "text/plain")})
@@ -1154,17 +1252,29 @@ def _selftest() -> int:
     else:
         print("[skip] видео: ffmpeg недоступен")
 
-    # --- пакет --------------------------------------------------------------
+    # --- пакет (файлы обрабатываются параллельно) ---------------------------
     res = client.post(
         "/api/media/batch",
         files=[
-            ("files", ("a.png", make_png(), "image/png")),
-            ("files", ("b.txt", b"just text", "text/plain")),
+            ("files", ("a.png", make_png((64, 48)), "image/png")),
+            ("files", ("b.png", make_png((48, 64)), "image/png")),
+            ("files", ("c.png", make_png((32, 32)), "image/png")),
+            ("files", ("d.txt", b"just text", "text/plain")),
         ],
     )
     body = res.json()
     check("batch -> 200", res.status_code == 200, res.text)
-    check("batch -> счётчики", (body.get("total"), body.get("converted"), body.get("rejected")) == (2, 1, 1), res.text)
+    check(
+        "batch -> счётчики",
+        (body.get("total"), body.get("converted"), body.get("rejected")) == (4, 3, 1),
+        res.text,
+    )
+    urls = [item.get("url") for item in body.get("items", []) if item.get("url")]
+    check(
+        "batch -> 3 независимых результата",
+        len(urls) == 3 and len(set(urls)) == 3 and all(client.get(u).status_code == 200 for u in urls),
+        str(urls),
+    )
 
     print()
     if failures:
